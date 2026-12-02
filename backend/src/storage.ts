@@ -1,8 +1,11 @@
-import { createClient } from '@supabase/supabase-js'
+import { createClient, type User } from '@supabase/supabase-js'
 
 // The backend treats objects as plain JSON; it only relies on every object having an id.
 export type BoardObject = { id: string } & Record<string, unknown>
 export type Board = { id: string; name: string; createdAt: string }
+// Members are stored by email, so someone can be added before they ever log in.
+// Name and avatar are only known once they have an account.
+export type Member = { email: string; name?: string; avatarUrl?: string }
 
 // This module is the only place that knows about the database.
 // The secret key stays in the backend; it must never reach the browser.
@@ -30,10 +33,43 @@ function fromObjectRow({ board_id, created_at, ...row }: Record<string, unknown>
   return fromRow(row) as BoardObject
 }
 
-export async function listBoards() {
-  const { data, error } = await supabase.from('boards').select().order('created_at', { ascending: false })
+// Name and picture from the Google account.
+export function profileOf(user: User) {
+  const { full_name, name, avatar_url } = user.user_metadata
+  return { name: full_name ?? name ?? user.email, avatarUrl: avatar_url }
+}
+
+// Name and avatar of everyone who has an account, by email.
+async function listProfiles() {
+  const { data, error } = await supabase.auth.admin.listUsers({ perPage: 1000 })
   if (error) throw new Error(error.message)
-  return data.map(row => fromRow(row) as Board)
+  return new Map(data.users.map(user => [user.email, profileOf(user)]))
+}
+
+// Only the boards the given email is a member of, each with all its members.
+export async function listBoards(email: string) {
+  const memberships = await supabase.from('board_members').select('board_id').eq('email', email)
+  if (memberships.error) throw new Error(memberships.error.message)
+  const { data, error } = await supabase
+    .from('boards')
+    .select('*, board_members(email, created_at)')
+    .in('id', memberships.data.map(row => row.board_id))
+    .order('created_at', { ascending: false })
+    .order('created_at', { referencedTable: 'board_members' })
+  if (error) throw new Error(error.message)
+  const profiles = await listProfiles()
+  return data.map(({ board_members, ...row }) => ({
+    ...(fromRow(row) as Board),
+    members: (board_members as Member[]).map(({ email }) => ({ email, ...profiles.get(email) })),
+  }))
+}
+
+// Returns undefined if the email is already a member of the board.
+export async function addMember(boardId: string, email: string) {
+  const { error } = await supabase.from('board_members').insert({ board_id: boardId, email })
+  if (error?.code === DUPLICATE_KEY) return undefined
+  if (error) throw new Error(error.message)
+  return { email, ...(await listProfiles()).get(email) } as Member
 }
 
 export async function getBoard(id: string) {
@@ -42,12 +78,14 @@ export async function getBoard(id: string) {
   return data ? (fromRow(data) as Board) : undefined
 }
 
+// Whoever creates a board becomes its first member.
 // Returns undefined if a board with this id already exists.
-export async function insertBoard(board: Pick<Board, 'id' | 'name'>) {
+export async function insertBoard(board: Pick<Board, 'id' | 'name'>, creator: User) {
   const { data, error } = await supabase.from('boards').insert(board).select().single()
   if (error?.code === DUPLICATE_KEY) return undefined
   if (error) throw new Error(error.message)
-  return fromRow(data) as Board
+  const member = await addMember(board.id, creator.email!)
+  return { ...(fromRow(data) as Board), members: [member] }
 }
 
 export async function renameBoard(id: string, name: string) {
