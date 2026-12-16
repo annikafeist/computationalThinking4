@@ -11,9 +11,19 @@ const VARIANTS: Record<BoardObject['type'], Component> = {
   'circle': CircleShape,
 }
 
-const { objects, load, addObject, resizeObject, updateText, updateStyle } = useBoard()
+const { objects, load, leave, addObject, resizeObject, updateText, updateStyle } = useBoard()
+const presence = usePresence()
 const board = await useBoards().getBoard(useRoute().params.id as string)
-if (board) await load(board.id)
+// Presence starts listening before the connection opens, so it hears who is already there.
+if (board) {
+  presence.start()
+  await load(board.id)
+}
+// Leaving the board closes its live connection.
+onBeforeUnmount(() => {
+  presence.stop()
+  leave()
+})
 
 // Local UI state of this user; it is not part of the shared board state.
 const scale = ref(1)
@@ -23,6 +33,15 @@ const editingId = ref<string | null>(null)
 
 const gesture = useObjectGesture(scale)
 useShortcuts(selectedId, editingId)
+
+// The others see what we see and what we have selected.
+presence.track(scale, offset)
+watch(selectedId, id => presence.select(id))
+
+// Our mouse pointer, in canvas coordinates, so it lands on the same spot at every zoom.
+function onPointerMove(event: PointerEvent) {
+  presence.moveCursor({ x: (event.clientX - offset.value.x) / scale.value, y: (event.clientY - offset.value.y) / scale.value })
+}
 
 const selectedObject = computed(() => objects.value.find(object => object.id === selectedId.value))
 
@@ -35,7 +54,9 @@ const contextBarPosition = computed(() => {
   return { left: `${left}px`, top: `${top}px` }
 })
 
+// What someone else has selected is locked: it cannot be selected, moved or edited meanwhile.
 function onGrab(object: BoardObject, event: PointerEvent, mode: GestureMode) {
+  if (presence.lockedBy(object.id)) return
   selectedId.value = object.id
   if (editingId.value !== object.id) gesture.start(event, object, mode)
 }
@@ -49,6 +70,7 @@ function onAdd(template: ObjectTemplate) {
 }
 
 function onEdit(object: BoardObject) {
+  if (presence.lockedBy(object.id)) return
   selectedId.value = object.id
   if ('text' in object) editingId.value = object.id
 }
@@ -61,8 +83,13 @@ function onEdit(object: BoardObject) {
       <NuxtLink to="/">Zur Übersicht</NuxtLink>
     </Button>
   </div>
-  <div v-else>
-    <InfiniteCanvas v-model:scale="scale" v-model:offset="offset" @pointerdown="selectedId = null">
+  <div v-else @pointermove="onPointerMove">
+    <InfiniteCanvas
+      v-model:scale="scale"
+      v-model:offset="offset"
+      @pointerdown="selectedId = null"
+      @interact="presence.unfollow()"
+    >
       <component
         :is="VARIANTS[object.type]"
         v-for="object in objects"
@@ -76,7 +103,9 @@ function onEdit(object: BoardObject) {
         @text="(text: string) => updateText(object.id, text)"
         @resize="(rect: Rect) => resizeObject(object.id, rect)"
       />
+      <PeerLayer :objects="objects" :scale="scale" />
     </InfiniteCanvas>
+    <PresenceBar />
     <ObjectContextBar
       v-if="selectedObject"
       :object="selectedObject"
